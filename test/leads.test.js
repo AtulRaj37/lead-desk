@@ -180,3 +180,35 @@ test('authorized user can retrieve a lead and add a note successfully', async ()
 
   await t.close();
 });
+
+test('GET /api/leads returns owner_name, accurate notes_count (0, 1, multiple), null owner, and no duplicates', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+
+  const leadZeroId = seedLead(t.db, { name: 'Zero Notes Unassigned', team: 'sales', ownerId: null });
+  const leadOneId = seedLead(t.db, { name: 'One Note Assigned', team: 'sales', ownerId: 4 });
+  const leadMultiId = seedLead(t.db, { name: 'Multi Notes Assigned', team: 'sales', ownerId: 1 });
+
+  const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+  insertNote.run(leadOneId, 1, 'First note', 'First note');
+  insertNote.run(leadMultiId, 1, 'Note A', 'Note A');
+  insertNote.run(leadMultiId, 4, 'Note B', 'Note B');
+  insertNote.run(leadMultiId, 1, 'Note C', 'Note C');
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 3);
+
+  const byId = new Map(res.body.map((r) => [r.id, r]));
+  assert.equal(byId.get(leadZeroId).owner_name, null);
+  assert.equal(byId.get(leadZeroId).notes_count, 0);
+
+  assert.equal(byId.get(leadOneId).owner_name, 'User 4');
+  assert.equal(byId.get(leadOneId).notes_count, 1);
+
+  assert.equal(byId.get(leadMultiId).owner_name, 'User 1');
+  assert.equal(byId.get(leadMultiId).notes_count, 3);
+
+  await t.close();
+});
