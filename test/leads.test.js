@@ -212,3 +212,202 @@ test('GET /api/leads returns owner_name, accurate notes_count (0, 1, multiple), 
 
   await t.close();
 });
+
+test('sequential duplicate submissions with same submission_id create one lead and one outbox email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Mobile User',
+    email: 'mobile@mail.example',
+    message: 'Need a quote',
+    submission_id: 'sub-seq-1',
+  };
+
+  const res1 = await t.request('/api/leads', { method: 'POST', body: payload });
+  const res2 = await t.request('/api/leads', { method: 'POST', body: payload });
+
+  assert.equal(res1.status, 201);
+  assert.equal(res2.status, 200);
+  assert.equal(res1.body.id, res2.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await t.close();
+});
+
+test('concurrent duplicate submissions with Promise.all create one lead and one outbox email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Double Tap',
+    email: 'tap@mail.example',
+    message: 'Slow network',
+    submission_id: 'sub-conc-1',
+  };
+
+  const [res1, res2] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  assert.equal(res1.body.id, res2.body.id);
+  assert.deepEqual([res1.status, res2.status].sort(), [200, 201]);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await t.close();
+});
+
+test('different submission_ids and omitted submission_ids create separate leads', async () => {
+  const t = await startTestServer();
+
+  const a = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'A', email: 'a@mail.example', message: 'Hi', submission_id: 'sub-a' },
+  });
+  const b = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'B', email: 'b@mail.example', message: 'Hi', submission_id: 'sub-b' },
+  });
+  const c = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'C', email: 'c@mail.example', message: 'Hi' },
+  });
+  const d = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'D', email: 'd@mail.example', message: 'Hi' },
+  });
+
+  assert.equal(a.status, 201);
+  assert.equal(b.status, 201);
+  assert.equal(c.status, 201);
+  assert.equal(d.status, 201);
+  assert.equal(new Set([a.body.id, b.body.id, c.body.id, d.body.id]).size, 4);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 4);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 4);
+
+  await t.close();
+});
+
+test('outbox enqueue failure rolls back lead and outbox atomically, and retry succeeds', async () => {
+  const { openDb, migrate } = await import('../server/db.js');
+  const { createApp } = await import('../server/app.js');
+
+  const db = openDb(':memory:');
+  migrate(db);
+  let shouldFail = true;
+  const flakyMailer = {
+    enqueue({ to, subject, body }) {
+      if (shouldFail) throw new Error('Outbox write failed');
+      db.prepare('INSERT INTO outbox (to_addr, subject, body) VALUES (?, ?, ?)').run(to, subject, body);
+    },
+  };
+
+  const app = createApp({ db, mailer: flakyMailer });
+  const server = await new Promise((r) => {
+    const s = app.listen(0, () => r(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const payload = { name: 'Retry User', email: 'retry@mail.example', message: 'Hi', submission_id: 'sub-retry' };
+
+  const failRes = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(failRes.status, 500);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
+
+  shouldFail = false;
+  const okRes = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const okBody = await okRes.json();
+  assert.equal(okRes.status, 201);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  const replayRes = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const replayBody = await replayRes.json();
+  assert.equal(replayRes.status, 200);
+  assert.equal(replayBody.id, okBody.id);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await new Promise((r) => server.close(r));
+});
+
+test('concurrent request cannot observe or return 200 for a failed lead/outbox transaction', async () => {
+  const { openDb, migrate } = await import('../server/db.js');
+  const { createApp } = await import('../server/app.js');
+
+  const db = openDb(':memory:');
+  migrate(db);
+  let calls = 0;
+  const failFirstMailer = {
+    enqueue({ to, subject, body }) {
+      calls += 1;
+      // First request inserts lead, then fails during outbox enqueue.
+      if (calls === 1) throw new Error('Simulated outbox failure');
+      db.prepare('INSERT INTO outbox (to_addr, subject, body) VALUES (?, ?, ?)').run(to, subject, body);
+    },
+  };
+
+  const app = createApp({ db, mailer: failFirstMailer });
+  const server = await new Promise((r) => {
+    const s = app.listen(0, () => r(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const payload = { name: 'Race User', email: 'race@mail.example', message: 'Hi', submission_id: 'sub-race-fail' };
+
+  const [resA, resB] = await Promise.all([
+    fetch(`${base}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+    fetch(`${base}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  ]);
+
+  // Request A fails (500) and rolls back atomically; Request B cannot return 200 for A's rolled-back lead,
+  // so B inserts its own lead and outbox record cleanly (201).
+  assert.deepEqual([resA.status, resB.status].sort(), [201, 500]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await new Promise((r) => server.close(r));
+});
+
+test('async/thenable mailer.enqueue and missing mailer.enqueue are rejected and roll back lead insert', async () => {
+  const { openDb, migrate } = await import('../server/db.js');
+  const { createApp } = await import('../server/app.js');
+
+  for (const badMailer of [{}, { enqueue: async () => {} }]) {
+    const db = openDb(':memory:');
+    migrate(db);
+    const app = createApp({ db, mailer: badMailer });
+    const server = await new Promise((r) => {
+      const s = app.listen(0, () => r(s));
+    });
+
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Bad Mailer', email: 'bad@mail.example', message: 'Hi', submission_id: 'sub-bad' }),
+    });
+    assert.equal(res.status, 500);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
+
+    await new Promise((r) => server.close(r));
+  }
+});

@@ -38,24 +38,61 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   });
 
   // Public enquiry form.
-  app.post('/api/leads', async (req, res) => {
+  app.post('/api/leads', (req, res) => {
     const { name, email, phone, message, team, submission_id } = req.body ?? {};
     if (!name?.trim() || !email?.includes('@') || !message?.trim()) {
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const submissionId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
 
-    await mailer.send({
-      to: email,
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    let leadId;
+    let created = false;
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = db
+        .prepare(
+          `INSERT INTO leads (name, email, phone, message, team, submission_id)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
+        )
+        .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submissionId);
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+      if (result.changes === 0 && submissionId !== null) {
+        const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submissionId);
+        leadId = existing.id;
+      } else {
+        leadId = Number(result.lastInsertRowid);
+        created = true;
+        if (typeof mailer?.enqueue !== 'function') {
+          throw new Error('Mailer must provide a synchronous enqueue() method');
+        }
+        const enqueueResult = mailer.enqueue({
+          to: email.trim(),
+          subject: 'Thanks for your enquiry',
+          body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+        });
+        if (
+          enqueueResult !== null &&
+          (typeof enqueueResult === 'object' || typeof enqueueResult === 'function') &&
+          typeof enqueueResult.then === 'function'
+        ) {
+          throw new Error('Mailer enqueue() must be synchronous and must not return a Promise');
+        }
+      }
+
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Preserve the original error if rollback itself fails.
+      }
+      throw err;
+    }
+
+    res.status(created ? 201 : 200).json({ id: leadId });
   });
 
   app.get('/api/stats', (req, res) => {
