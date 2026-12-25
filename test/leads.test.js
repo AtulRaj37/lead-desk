@@ -38,3 +38,145 @@ test('admin can list leads', async () => {
   assert.equal(res.body.length, 1);
   await t.close();
 });
+
+function seedLead(db, { name, team, ownerId = null }) {
+  const res = db
+    .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+    .run(name, `${name.toLowerCase().replace(/\s+/g, '.')}@mail.example`, 'Hello', team, ownerId);
+  return Number(res.lastInsertRowid);
+}
+
+test('sales manager cannot list accounts leads', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  seedLead(t.db, { name: 'Sales Lead', team: 'sales' });
+  seedLead(t.db, { name: 'Accounts Lead', team: 'accounts' });
+
+  const res = await t.request('/api/leads', { userId: 2 });
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    res.body.map((l) => l.name),
+    ['Sales Lead'],
+  );
+  await t.close();
+});
+
+test('accounts manager cannot list sales leads', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+  seedLead(t.db, { name: 'Sales Lead', team: 'sales' });
+  seedLead(t.db, { name: 'Accounts Lead', team: 'accounts' });
+
+  const res = await t.request('/api/leads', { userId: 3 });
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    res.body.map((l) => l.name),
+    ['Accounts Lead'],
+  );
+  await t.close();
+});
+
+test('admin can list leads from both teams', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  seedLead(t.db, { name: 'Sales Lead', team: 'sales' });
+  seedLead(t.db, { name: 'Accounts Lead', team: 'accounts' });
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 2);
+  await t.close();
+});
+
+test('member sees own assigned and unassigned leads in their team, but not other members or other team', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 6, role: 'member', team: 'accounts' });
+
+  seedLead(t.db, { name: 'Own Sales', team: 'sales', ownerId: 4 });
+  seedLead(t.db, { name: 'Unassigned Sales', team: 'sales', ownerId: null });
+  seedLead(t.db, { name: 'Other Member Sales', team: 'sales', ownerId: 5 });
+  seedLead(t.db, { name: 'Unassigned Accounts', team: 'accounts', ownerId: null });
+  seedLead(t.db, { name: 'Other Team Assigned', team: 'accounts', ownerId: 6 });
+
+  const res = await t.request('/api/leads', { userId: 4 });
+  assert.equal(res.status, 200);
+  const names = res.body.map((l) => l.name).sort();
+  assert.deepEqual(names, ['Own Sales', 'Unassigned Sales']);
+  await t.close();
+});
+
+test('user cannot retrieve an individual lead outside their authorized scope', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+  const accountsLeadId = seedLead(t.db, { name: 'Accounts Lead', team: 'accounts' });
+  const otherMemberLeadId = seedLead(t.db, { name: 'Other Sales Lead', team: 'sales', ownerId: 5 });
+
+  const resManager = await t.request(`/api/leads/${accountsLeadId}`, { userId: 2 });
+  assert.equal(resManager.status, 404);
+  assert.deepEqual(resManager.body, { error: 'Lead not found' });
+
+  const resMember = await t.request(`/api/leads/${otherMemberLeadId}`, { userId: 4 });
+  assert.equal(resMember.status, 404);
+  assert.deepEqual(resMember.body, { error: 'Lead not found' });
+
+  await t.close();
+});
+
+test('user cannot add a note to a lead outside their authorized scope', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+  const accountsLeadId = seedLead(t.db, { name: 'Accounts Lead', team: 'accounts' });
+  const otherMemberLeadId = seedLead(t.db, { name: 'Other Sales Lead', team: 'sales', ownerId: 5 });
+
+  const resManager = await t.request(`/api/leads/${accountsLeadId}/notes`, {
+    method: 'POST',
+    userId: 2,
+    body: { text: 'Unauthorized manager note' },
+  });
+  assert.equal(resManager.status, 404);
+  assert.deepEqual(resManager.body, { error: 'Lead not found' });
+
+  const resMember = await t.request(`/api/leads/${otherMemberLeadId}/notes`, {
+    method: 'POST',
+    userId: 4,
+    body: { text: 'Unauthorized member note' },
+  });
+  assert.equal(resMember.status, 404);
+  assert.deepEqual(resMember.body, { error: 'Lead not found' });
+
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM notes').get().n, 0);
+  await t.close();
+});
+
+test('authorized user can retrieve a lead and add a note successfully', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  const salesLeadId = seedLead(t.db, { name: 'Sales Lead', team: 'sales' });
+
+  const getRes = await t.request(`/api/leads/${salesLeadId}`, { userId: 2 });
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.body.name, 'Sales Lead');
+
+  const noteRes = await t.request(`/api/leads/${salesLeadId}/notes`, {
+    method: 'POST',
+    userId: 2,
+    body: { text: 'Followed up with client' },
+  });
+  assert.equal(noteRes.status, 201);
+  assert.equal(typeof noteRes.body.id, 'number');
+
+  const afterRes = await t.request(`/api/leads/${salesLeadId}`, { userId: 2 });
+  assert.equal(afterRes.status, 200);
+  assert.equal(afterRes.body.notes.length, 1);
+  assert.equal(afterRes.body.notes[0].text, 'Followed up with client');
+
+  await t.close();
+});
